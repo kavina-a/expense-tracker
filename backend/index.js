@@ -13,6 +13,7 @@ const { apiAuth, mountAuthRoutes } = require('./auth');
 const { seedKeysFromEnv } = require('./auth/keys');
 const { mountAgentRoutes } = require('./agent');
 const { mountV1 } = require('./v1');
+const { mountMcp } = require('./mcp');
 const { todayColombo, monthColombo, yearColombo } = require('./time');
 
 const app = express();
@@ -50,6 +51,7 @@ app.use('/api', apiAuth);
 mountAuthRoutes(app);
 mountAgentRoutes(app);
 mountV1(app);
+mountMcp(app);
 
 const VALID_TYPES = ['income', 'expense', 'investment'];
 
@@ -531,6 +533,7 @@ if (require.main === module) app.listen(PORT, () => {
   console.log(`🔗  WhatsApp webhook: http://localhost:${PORT}/webhook`);
   console.log(`📱  Telegram webhook: http://localhost:${PORT}/telegram`);
   console.log(`💬  SMS ingest:       http://localhost:${PORT}/api/sms-ingest`);
+  console.log(`🔌  MCP:              http://localhost:${PORT}/mcp`);
   console.log(`📦  Backup:           GET ${PORT}/api/backup`);
   console.log(`🔐  Dashboard login:  ${process.env.DASHBOARD_PASSWORD ? 'enabled' : 'NOT CONFIGURED (set DASHBOARD_PASSWORD, or the dashboard cannot sign in)'}`);
   console.log(`🔔  Notify channel:   ${require('./notify').channel()}\n`);

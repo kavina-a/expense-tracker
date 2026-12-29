@@ -22,6 +22,8 @@ const ACTION_TYPES = [
   'capture_batch',
   'correct_transaction',
   'resolve_aggregator',
+  'delete_transaction',
+  'restore_transaction',
 ];
 const CAPTURE_TYPES = ['expense', 'income'];
 const CORRECTION_TYPES = ['expense', 'income', 'investment', 'transfer'];
@@ -67,6 +69,9 @@ function publicTransaction(row) {
     bank: row.bank,
     direction: row.direction,
     needs_review: row.needs_review ? 1 : 0,
+    deleted_at: row.deleted_at || null,
+    deleted_reason: row.deleted_reason || null,
+    deleted: Boolean(row.deleted_at),
   };
 }
 
@@ -131,6 +136,7 @@ function resolveCategoryName(name, { createIfAbsent = false, icon, color, type =
 
 function searchTransactions({
   from, to, month, q, merchant, category, amount, type, status, limit = 200,
+  include_deleted = false,
 } = {}) {
   const take = Math.min(Math.max(parseInt(limit, 10) || 200, 1), 1000);
   let fromDate = from ? requireDate(from, 'from') : null;
@@ -147,11 +153,18 @@ function searchTransactions({
     WHERE (raw_message IS NULL OR raw_message NOT LIKE '__budget_alert_%')
   `;
   const params = [];
+  const wantDeleted = String(status || '').toLowerCase() === 'deleted';
+  const includeDeleted = Boolean(include_deleted) || wantDeleted;
+  if (wantDeleted) {
+    sql += ' AND deleted_at IS NOT NULL';
+  } else if (!includeDeleted) {
+    sql += ' AND deleted_at IS NULL';
+  }
   if (fromDate) { sql += ' AND date >= ?'; params.push(fromDate); }
   if (toDate) { sql += ' AND date <= ?'; params.push(toDate); }
   if (category) { sql += ' AND category = ?'; params.push(category); }
   if (type) { sql += ' AND type = ?'; params.push(type); }
-  if (status) { sql += ' AND COALESCE(status, \'posted\') = ?'; params.push(status); }
+  if (status && !wantDeleted) { sql += ' AND COALESCE(status, \'posted\') = ?'; params.push(status); }
   if (amount != null && amount !== '') {
     sql += ' AND ROUND(amount * 100) = ?';
     params.push(cents(requireAmount(amount)));
@@ -190,6 +203,7 @@ function loadDateAmountCandidates(date, amount, type = 'expense') {
     WHERE type = ?
       AND date = ?
       AND COALESCE(status, 'posted') NOT IN ('reversed', 'voided')
+      AND deleted_at IS NULL
       AND (raw_message IS NULL OR raw_message NOT LIKE '__budget_alert_%')
     ORDER BY id ASC
   `).all(type, date).filter((row) => sameAmount(row.amount, amount));
@@ -517,6 +531,12 @@ function correctTransaction(payload = {}) {
 
   const row = dbApi.getTransactionById(id);
   if (!row) throw httpError(404, 'Not found');
+  if (row.deleted_at) {
+    throw httpError(409, 'Transaction is deleted; restore it before correcting', {
+      code: 'deleted',
+      current: publicTransaction(row),
+    });
+  }
 
   const mismatches = expectedMatches(row, expected);
   if (mismatches.length) {
@@ -630,6 +650,12 @@ function resolveAggregator(payload = {}) {
   if (!Number.isFinite(id) || id <= 0) throw httpError(400, 'transaction_id is required');
   const row = dbApi.getTransactionById(id);
   if (!row) throw httpError(404, 'Not found');
+  if (row.deleted_at) {
+    throw httpError(409, 'Transaction is deleted; restore it before answering', {
+      code: 'deleted',
+      current: publicTransaction(row),
+    });
+  }
   if (!isAggregatorMerchant(row.merchant)) {
     throw httpError(400, 'transaction is not an aggregator payment');
   }
@@ -865,6 +891,93 @@ function logAction({ keyId, actor, type, reason, idempotencyKey, request, result
   return hydrateAction(db.prepare('SELECT * FROM agent_actions WHERE id = ?').get(info.lastInsertRowid));
 }
 
+function requireTransactionId(payload) {
+  const id = parseInt(payload.transaction_id, 10);
+  if (!Number.isFinite(id) || id <= 0) throw httpError(400, 'transaction_id is required');
+  return id;
+}
+
+function deletedReasonFrom(payload) {
+  const text = payload.deleted_reason != null ? payload.deleted_reason : payload.reason;
+  if (text == null) return null;
+  const trimmed = String(text).trim();
+  return trimmed || null;
+}
+
+function deleteTransactionAction(payload = {}) {
+  const id = requireTransactionId(payload);
+  const row = dbApi.getTransactionById(id);
+  if (!row) throw httpError(404, 'Not found');
+  const before = publicTransaction(row);
+  if (row.deleted_at) {
+    return {
+      ok: true,
+      action: 'already_deleted',
+      transaction_id: id,
+      transaction: before,
+    };
+  }
+  if (payload.dry_run) {
+    return {
+      ok: true,
+      action: 'deleted',
+      dry_run: true,
+      transaction_id: id,
+      transaction: before,
+    };
+  }
+  const updated = dbApi.softDeleteTransaction(id, { reason: deletedReasonFrom(payload) });
+  recordEvent(id, {
+    actor: 'ledger',
+    reason: 'soft_delete',
+    data: { deleted_reason: updated.deleted_reason || null },
+  });
+  return {
+    ok: true,
+    action: 'deleted',
+    transaction_id: id,
+    transaction: publicTransaction(updated),
+    before_image: before,
+  };
+}
+
+function restoreTransactionAction(payload = {}) {
+  const id = requireTransactionId(payload);
+  const row = dbApi.getTransactionById(id);
+  if (!row) throw httpError(404, 'Not found');
+  const before = publicTransaction(row);
+  if (!row.deleted_at) {
+    return {
+      ok: true,
+      action: 'not_deleted',
+      transaction_id: id,
+      transaction: before,
+    };
+  }
+  if (payload.dry_run) {
+    return {
+      ok: true,
+      action: 'restored',
+      dry_run: true,
+      transaction_id: id,
+      transaction: before,
+    };
+  }
+  const updated = dbApi.restoreTransaction(id);
+  recordEvent(id, {
+    actor: 'ledger',
+    reason: 'restore',
+    data: { previously_deleted_at: row.deleted_at, previously_deleted_reason: row.deleted_reason || null },
+  });
+  return {
+    ok: true,
+    action: 'restored',
+    transaction_id: id,
+    transaction: publicTransaction(updated),
+    before_image: before,
+  };
+}
+
 function runTypedAction(type, payload) {
   if (type === 'ensure_category') return ensureCategoryAction(payload);
   if (type === 'upsert_mapping') return upsertMappingAction(payload);
@@ -873,6 +986,8 @@ function runTypedAction(type, payload) {
   if (type === 'capture_batch') return captureBatch(payload);
   if (type === 'correct_transaction') return correctTransaction(payload);
   if (type === 'resolve_aggregator') return resolveAggregator(payload);
+  if (type === 'delete_transaction') return deleteTransactionAction(payload);
+  if (type === 'restore_transaction') return restoreTransactionAction(payload);
   throw httpError(400, `Unknown action type: ${type}`);
 }
 
@@ -1019,6 +1134,8 @@ module.exports = {
   captureBatch,
   correctTransaction,
   resolveAggregator,
+  deleteTransactionAction,
+  restoreTransactionAction,
   ensureCategoryAction,
   upsertMappingAction,
   dispatchAction,

@@ -2,6 +2,21 @@
 
 Plain-English notes on each phase of the autonomy work.
 
+## Soft-delete and a remote MCP server
+
+**Before this:** there was no API-key way to delete a transaction. Dashboard delete was a hard `DELETE FROM`. Agent keys were documented as unable to delete or restore.
+
+**What changed**
+
+- Transactions get `deleted_at` and `deleted_reason` (migration `008_soft_delete`, additive columns only). Soft-deleted rows drop out of lists, totals, summaries, budgets, and capture matching. `GET` by id still returns them so they can be restored. This is not an SMS `voided` status.
+- Agent actions `delete_transaction` and `restore_transaction` (`dry_run`, `idempotency_key`, action log). REST: `DELETE /api/v1/transactions/{id}` and `POST /api/v1/transactions/{id}/restore`. Dashboard delete is now the same soft-delete.
+- Agent keys may call those v1 routes (and `/mcp`). Dashboard `DELETE /api/transactions/:id` stays 403 for agent keys. No new scope; the existing Ledger agent key works. OpenAPI **1.4.0**.
+- Streamable HTTP MCP at `POST /mcp` on the same Railway service. Bearer/X-API-Key, same keys. Tools cover list/search, get, add expense/income, edit, soft-delete, restore, list/create categories.
+
+**Not in this change:** no production deletes. No new env vars.
+
+**Tests:** fictional merchants only.
+
 ## Mintpay is a payment method, not a shop
 
 **Before this:** a Mintpay bank SMS was treated like any merchant. A leftover `category_rules` row, a Ledger mapping, a Groq guess, or one Telegram category tap could stamp **every** later Mintpay charge with the same category (for example Out w Friends), even though Mintpay is only the way the card was charged.

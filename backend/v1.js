@@ -64,7 +64,8 @@ const PATHS = {
         { name: 'category', in: 'query', schema: { type: 'string' } },
         { name: 'amount', in: 'query', schema: { type: 'number' } },
         { name: 'type', in: 'query', schema: { type: 'string' } },
-        { name: 'status', in: 'query', schema: { type: 'string' } },
+        { name: 'status', in: 'query', schema: { type: 'string', description: 'posted, refunded, voided, or deleted' } },
+        { name: 'include_deleted', in: 'query', schema: { type: 'boolean', default: false } },
         { name: 'limit', in: 'query', schema: { type: 'integer', default: 200 } },
       ],
       responses: {
@@ -77,7 +78,7 @@ const PATHS = {
   '/transactions/{id}': {
     get: {
       operationId: 'getTransaction',
-      summary: 'One transaction by id (no raw SMS text)',
+      summary: 'One transaction by id (no raw SMS text). Includes soft-deleted rows so they can be restored.',
       parameters: [
         { name: 'id', in: 'path', required: true, schema: { type: 'integer' } },
       ],
@@ -85,6 +86,62 @@ const PATHS = {
         200: { description: 'Transaction' },
         404: { description: 'Not found' },
         401: { description: 'Missing or invalid API key' },
+      },
+    },
+    delete: {
+      operationId: 'deleteTransaction',
+      summary: 'Soft-delete a transaction',
+      description: [
+        'Sets deleted_at and optional deleted_reason. The row stays in the database.',
+        'Totals, summaries, budgets, and list endpoints omit it until restore.',
+        'This is not an SMS void. Agent keys may call this path.',
+        'Body may include reason, deleted_reason, dry_run, and idempotency_key.',
+        'Logged as delete_transaction in the agent action log.',
+      ].join(' '),
+      parameters: [
+        { name: 'id', in: 'path', required: true, schema: { type: 'integer' } },
+      ],
+      requestBody: {
+        required: false,
+        content: {
+          'application/json': {
+            schema: { $ref: '#/components/schemas/DeleteTransactionRequest' },
+          },
+        },
+      },
+      responses: {
+        200: { description: 'Soft-deleted (or already deleted)' },
+        401: { description: 'Missing or invalid API key' },
+        403: { description: 'Key scope cannot write' },
+        404: { description: 'Not found' },
+      },
+    },
+  },
+  '/transactions/{id}/restore': {
+    post: {
+      operationId: 'restoreTransaction',
+      summary: 'Undo a soft-delete',
+      description: [
+        'Clears deleted_at / deleted_reason so the row counts again.',
+        'Agent keys may call this path. Logged as restore_transaction.',
+        'Body may include reason, dry_run, and idempotency_key.',
+      ].join(' '),
+      parameters: [
+        { name: 'id', in: 'path', required: true, schema: { type: 'integer' } },
+      ],
+      requestBody: {
+        required: false,
+        content: {
+          'application/json': {
+            schema: { $ref: '#/components/schemas/RestoreTransactionRequest' },
+          },
+        },
+      },
+      responses: {
+        200: { description: 'Restored (or was not deleted)' },
+        401: { description: 'Missing or invalid API key' },
+        403: { description: 'Key scope cannot write' },
+        404: { description: 'Not found' },
       },
     },
   },
@@ -124,15 +181,16 @@ const PATHS = {
       operationId: 'postAgentAction',
       summary: 'Typed, reason-required Ledger write',
       description: [
-        'Types: ensure_category, upsert_mapping, capture_expense, capture_income, capture_batch, correct_transaction, resolve_aggregator.',
+        'Types: ensure_category, upsert_mapping, capture_expense, capture_income, capture_batch, correct_transaction, resolve_aggregator, delete_transaction, restore_transaction.',
         'Capture matches the same type by exact Colombo date + amount (cents). Nearby amounts or dates are never matched.',
         'A unique exact hit is enriched. Several exact hits return needs_review. A miss inserts source=ledger with account_masked null.',
         'correct_transaction updates one existing row by id. expected.date and expected.amount must match the current row or the call returns 409.',
         'Corrections change accounting fields only. SMS raw text, source, account, and occurred_at are left alone. No balancing fees are invented.',
         'resolve_aggregator records the shop and Pay Now vs instalments for one Mintpay (aggregator) charge. It does not teach a global Mintpay category.',
+        'delete_transaction soft-deletes by id (deleted_at + optional deleted_reason). restore_transaction undoes that. Neither is an SMS void.',
         'dry_run=true previews without writing and does not consume idempotency_key.',
         'currency must be LKR. Do not send account, card, or time-of-day unless the user supplied evidence.',
-        'Agent keys may POST only this path.',
+        'Agent keys may POST this path, DELETE /transactions/{id}, and POST /transactions/{id}/restore.',
       ].join(' '),
       requestBody: {
         required: true,
@@ -192,6 +250,42 @@ const SCHEMAS = {
       description: { type: 'string' },
       note: { type: 'string' },
       merchant: { type: 'string' },
+    },
+  },
+  DeleteTransactionPayload: {
+    type: 'object',
+    required: ['transaction_id'],
+    description: 'Soft-delete one row. Optional deleted_reason is stored on the row; the action-level reason is still required.',
+    properties: {
+      transaction_id: { type: 'integer' },
+      deleted_reason: { type: 'string' },
+      reason: { type: 'string', description: 'Alias for deleted_reason when sent inside the payload' },
+      dry_run: { type: 'boolean' },
+    },
+  },
+  RestoreTransactionPayload: {
+    type: 'object',
+    required: ['transaction_id'],
+    properties: {
+      transaction_id: { type: 'integer' },
+      dry_run: { type: 'boolean' },
+    },
+  },
+  DeleteTransactionRequest: {
+    type: 'object',
+    properties: {
+      reason: { type: 'string' },
+      deleted_reason: { type: 'string' },
+      dry_run: { type: 'boolean' },
+      idempotency_key: { type: 'string' },
+    },
+  },
+  RestoreTransactionRequest: {
+    type: 'object',
+    properties: {
+      reason: { type: 'string' },
+      dry_run: { type: 'boolean' },
+      idempotency_key: { type: 'string' },
     },
   },
   ResolveAggregatorPayload: {
@@ -271,18 +365,22 @@ const SCHEMAS = {
           'capture_batch',
           'correct_transaction',
           'resolve_aggregator',
+          'delete_transaction',
+          'restore_transaction',
         ],
       },
       reason: { type: 'string' },
       idempotency_key: { type: 'string' },
       dry_run: { type: 'boolean' },
       payload: {
-        description: 'Shape depends on type. capture_expense/capture_income use CaptureItem; capture_batch uses CaptureBatchPayload; correct_transaction uses CorrectTransactionPayload; resolve_aggregator uses ResolveAggregatorPayload.',
+        description: 'Shape depends on type. capture_expense/capture_income use CaptureItem; capture_batch uses CaptureBatchPayload; correct_transaction uses CorrectTransactionPayload; resolve_aggregator uses ResolveAggregatorPayload; delete_transaction uses DeleteTransactionPayload; restore_transaction uses RestoreTransactionPayload.',
         oneOf: [
           { $ref: '#/components/schemas/CaptureItem' },
           { $ref: '#/components/schemas/CaptureBatchPayload' },
           { $ref: '#/components/schemas/CorrectTransactionPayload' },
           { $ref: '#/components/schemas/ResolveAggregatorPayload' },
+          { $ref: '#/components/schemas/DeleteTransactionPayload' },
+          { $ref: '#/components/schemas/RestoreTransactionPayload' },
         ],
       },
     },
@@ -294,11 +392,12 @@ function openApiDocument(req) {
     openapi: '3.1.0',
     info: {
       title: 'Suspense Tracker',
-      version: '1.3.0',
+      version: '1.4.0',
       description: [
         'Send Authorization: Bearer <api key> (or X-API-Key).',
-        'An agent-scope key can GET these paths and POST /agent/actions.',
-        'It cannot read /backup, delete rows, or use dashboard write routes.',
+        'An agent-scope key can GET these paths, POST /agent/actions, DELETE /transactions/{id} (soft-delete), and POST /transactions/{id}/restore.',
+        'It cannot read /backup, hard-delete rows, or use dashboard write routes.',
+        'Soft-deleted rows are omitted from lists, totals, summaries, and budgets until restored. GET by id still returns them.',
         'Dates are Asia/Colombo. Amounts are LKR.',
       ].join(' '),
     },
@@ -354,6 +453,7 @@ function mountV1(app) {
       amount: req.query.amount,
       type: req.query.type,
       status: req.query.status,
+      include_deleted: req.query.include_deleted === 'true' || req.query.include_deleted === '1',
       limit: req.query.limit,
     });
     res.json(result);
@@ -377,6 +477,37 @@ function mountV1(app) {
       type: body.type,
       reason: body.reason,
       payload: body.payload || {},
+      idempotency_key: body.idempotency_key,
+      dry_run: body.dry_run,
+      auth: req.auth,
+    });
+    res.json(result);
+  }));
+
+  app.delete('/api/v1/transactions/:id', wrap((req, res) => {
+    const body = req.body || {};
+    const result = capture.dispatchAction({
+      type: 'delete_transaction',
+      reason: body.reason || 'soft delete via API',
+      payload: {
+        transaction_id: parseInt(req.params.id, 10),
+        deleted_reason: body.deleted_reason || body.reason || null,
+      },
+      idempotency_key: body.idempotency_key,
+      dry_run: body.dry_run,
+      auth: req.auth,
+    });
+    res.json(result);
+  }));
+
+  app.post('/api/v1/transactions/:id/restore', wrap((req, res) => {
+    const body = req.body || {};
+    const result = capture.dispatchAction({
+      type: 'restore_transaction',
+      reason: body.reason || 'restore via API',
+      payload: {
+        transaction_id: parseInt(req.params.id, 10),
+      },
       idempotency_key: body.idempotency_key,
       dry_run: body.dry_run,
       auth: req.auth,

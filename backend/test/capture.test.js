@@ -250,10 +250,12 @@ describe('Ledger v1 HTTP', () => {
       '/categories',
       '/merchant-mappings',
       '/agent/actions',
+      '/transactions/{id}/restore',
     ]) {
       assert.ok(spec.paths[path], path);
     }
-    assert.equal(spec.info.version, '1.3.0');
+    assert.equal(spec.info.version, '1.4.0');
+    assert.ok(spec.paths['/transactions/{id}'].delete);
     assert.ok(spec.paths['/agent/actions'].post);
     assert.ok(spec.paths['/agent/actions'].get);
   });
@@ -396,7 +398,12 @@ describe('Ledger v1 HTTP', () => {
     assert.ok(types.includes('capture_income'));
     assert.ok(types.includes('correct_transaction'));
     assert.ok(types.includes('resolve_aggregator'));
+    assert.ok(types.includes('delete_transaction'));
+    assert.ok(types.includes('restore_transaction'));
     assert.ok(spec.paths['/transactions/{id}']);
+    assert.ok(spec.paths['/transactions/{id}'].delete);
+    assert.ok(spec.paths['/transactions/{id}/restore']);
+    assert.equal(spec.info.version, '1.4.0');
   });
 });
 

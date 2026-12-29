@@ -3,7 +3,8 @@
 // Callers are one of:
 //   - a browser with a session cookie        -> full access (single user)
 //   - an API key, scope full                  -> full access
-//   - an API key, scope agent                 -> GET plus POST /api/v1/agent/actions
+//   - an API key, scope agent                 -> GET plus POST /api/v1/agent/actions,
+//     DELETE /api/v1/transactions/:id, POST /api/v1/transactions/:id/restore
 //   - an API key, scope ingest                -> SMS ingest routes only
 //
 // The webhooks (/webhook, /telegram) are outside /api and keep their own secrets.
@@ -18,8 +19,18 @@ const PUBLIC_PATHS = new Set(['/auth/login', '/auth/logout']);
 const SELF_AUTH_PREFIXES = ['/sms-ingest', '/sms-review'];
 // Whole-database export: only a full-scope caller, never the agent.
 const FULL_ONLY_PATHS = new Set(['/backup', '/restore']);
-// Ledger writes stay on this one route. Dashboard POST /api/transactions etc. stay closed.
+// Ledger writes stay on the typed action route plus v1 soft-delete / restore.
+// Dashboard POST /api/transactions etc. stay closed to agent keys.
 const AGENT_WRITE_PATHS = new Set(['/v1/agent/actions']);
+const AGENT_DELETE_TX = /^\/v1\/transactions\/\d+$/;
+const AGENT_RESTORE_TX = /^\/v1\/transactions\/\d+\/restore$/;
+
+function agentWriteAllowed(method, apiPath) {
+  if (method === 'POST' && AGENT_WRITE_PATHS.has(apiPath)) return true;
+  if (method === 'DELETE' && AGENT_DELETE_TX.test(apiPath)) return true;
+  if (method === 'POST' && AGENT_RESTORE_TX.test(apiPath)) return true;
+  return false;
+}
 
 function bearerToken(req) {
   const header = req.get('authorization') || '';
@@ -47,7 +58,7 @@ function scopeAllows(scope, method, apiPath) {
   if (scope === 'agent') {
     if (FULL_ONLY_PATHS.has(apiPath)) return false;
     if (method === 'GET' || method === 'HEAD') return true;
-    return method === 'POST' && AGENT_WRITE_PATHS.has(apiPath);
+    return agentWriteAllowed(method, apiPath);
   }
   return false; // ingest keys only reach the SMS routes, which authenticate themselves
 }
@@ -127,4 +138,12 @@ function mountAuthRoutes(app) {
   });
 }
 
-module.exports = { apiAuth, mountAuthRoutes, authenticate, scopeAllows, bearerToken, AGENT_WRITE_PATHS };
+module.exports = {
+  apiAuth,
+  mountAuthRoutes,
+  authenticate,
+  scopeAllows,
+  bearerToken,
+  AGENT_WRITE_PATHS,
+  agentWriteAllowed,
+};

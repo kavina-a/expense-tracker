@@ -39,10 +39,10 @@ Send a key as `Authorization: Bearer stk_…` (or `X-API-Key`). Other commands, 
 | Scope | Can do |
 |---|---|
 | `full` | Everything, including backup and restore |
-| `agent` | All `GET`s except the full backup, plus `POST /api/v1/agent/actions` (categories, mappings, expense/income capture, ID corrections, one-off Mintpay aggregator answers). Cannot delete, restore, or use dashboard write routes. |
+| `agent` | All `GET`s except the full backup, plus `POST /api/v1/agent/actions` (categories, mappings, expense/income capture, ID corrections, one-off Mintpay aggregator answers, **soft-delete and restore**), `DELETE /api/v1/transactions/:id`, and `POST /api/v1/transactions/:id/restore`. Cannot use dashboard write routes (including dashboard `DELETE /api/transactions/:id`). The existing Ledger `agent` key already has this; no new scope or seed is required. |
 | `ingest` | The SMS routes only |
 
-Ledger's contract is `GET /api/v1/openapi.json` (payload schemas under `components.schemas`). Besides the inbox it can search transactions by Colombo date range, fetch one row by id, list categories and merchant mappings, and POST typed actions: `ensure_category`, `upsert_mapping`, `capture_expense`, `capture_income`, `capture_batch`, `correct_transaction`, `resolve_aggregator`. Mintpay SMS is a payment method: it is not auto-categorised; Ledger is asked for the shop and Pay Now vs instalments, and one answer does not become a global Mintpay rule. Each action needs a `reason`. Capture matches the **same type** by exact date + amount (to the cent) — nearby amounts or dates are never chosen. A unique hit is annotated; several hits return `needs_review`; a miss inserts `source=ledger` with `account_masked` left empty. `correct_transaction` updates one existing row by id when `expected.date` and `expected.amount` still match; otherwise `409`. It does not rewrite SMS text, source, or account, and it does not invent fees. `dry_run: true` previews without writing. Replay the same `idempotency_key` to no-op. Reviewed JSON belongs in a gitignored file (see `backend/ledger/capture.example.json` and `correction.example.json` for fictional shape). Run corrections in a batch *before* capture items so an updated row can then exact-match instead of inserting a duplicate.
+Ledger's contract is `GET /api/v1/openapi.json` (payload schemas under `components.schemas`, version **1.4.0**). Besides the inbox it can search transactions by Colombo date range, fetch one row by id (including a soft-deleted row), list categories and merchant mappings, and POST typed actions: `ensure_category`, `upsert_mapping`, `capture_expense`, `capture_income`, `capture_batch`, `correct_transaction`, `resolve_aggregator`, `delete_transaction`, `restore_transaction`. Mintpay SMS is a payment method: it is not auto-categorised; Ledger is asked for the shop and Pay Now vs instalments, and one answer does not become a global Mintpay rule. Each action needs a `reason`. Capture matches the **same type** by exact date + amount (to the cent) — nearby amounts or dates are never chosen. A unique hit is annotated; several hits return `needs_review`; a miss inserts `source=ledger` with `account_masked` left empty. `correct_transaction` updates one existing row by id when `expected.date` and `expected.amount` still match; otherwise `409`. It does not rewrite SMS text, source, or account, and it does not invent fees. `delete_transaction` sets `deleted_at` (and optional `deleted_reason`); it is not an SMS void. Soft-deleted rows drop out of totals, summaries, budgets, and lists until `restore_transaction`. `dry_run: true` previews without writing. Replay the same `idempotency_key` to no-op. The same delete/restore can go through REST: `DELETE /api/v1/transactions/{id}` and `POST /api/v1/transactions/{id}/restore`. Reviewed JSON belongs in a gitignored file (see `backend/ledger/capture.example.json` and `correction.example.json` for fictional shape). Run corrections in a batch *before* capture items so an updated row can then exact-match instead of inserting a duplicate.
 
 ```bash
 # Inspect without writing:
@@ -53,6 +53,43 @@ LEDGER_API_KEY=stk_... npm run ledger:capture -- --file ./october.capture.json -
 ```
 
 User-approved mapping patterns (no amounts) ship with the app: Cloudflare domain for Taggy only (`DOMAIN+TAGGY`; a Cloudflare domain charge without TAGGY stays unmatched), Fashn.ai → Modelsnapper, Claude → AI Tools. Transaction rows are never seeded.
+
+### MCP server
+
+The tracker exposes a remote **Streamable HTTP** MCP server on the same Railway service as the API:
+
+```
+https://kavina-expense-tracker.up.railway.app/mcp
+```
+
+Auth is the same API key as the REST API. Send it as a Bearer header (agent or full scope; ingest keys are rejected):
+
+```
+Authorization: Bearer stk_<prefix>_<secret>
+```
+
+`X-API-Key: stk_…` also works. No new environment variable.
+
+**Cursor / Claude Desktop / any MCP client** that supports Streamable HTTP: add a server with that URL and the Bearer header. Example Cursor MCP config:
+
+```json
+{
+  "mcpServers": {
+    "expense-tracker": {
+      "url": "https://kavina-expense-tracker.up.railway.app/mcp",
+      "headers": {
+        "Authorization": "Bearer stk_…"
+      }
+    }
+  }
+}
+```
+
+Clients POST JSON-RPC (`initialize`, `tools/list`, `tools/call`) to `/mcp`. `GET /mcp` is not a stream; use POST.
+
+Tools: `list_transactions`, `get_transaction`, `add_expense`, `add_income`, `edit_transaction`, `delete_transaction`, `restore_transaction`, `list_categories`, `create_category`. Writes are the same Ledger actions as `POST /api/v1/agent/actions` (`dry_run` and `idempotency_key` work). Soft-delete never removes the SQLite row.
+
+Locally the URL is `http://localhost:3000/mcp` (or whatever `PORT` you set).
 
 ### Where prompts go
 
