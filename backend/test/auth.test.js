@@ -155,6 +155,14 @@ describe('API keys', () => {
     assert.equal((await call('/api/backup', { headers: bearer(key) })).status, 403);
     const del = await call('/api/transactions/1', { method: 'DELETE', headers: bearer(key) });
     assert.equal(del.status, 403);
+    const v1Delete = await call('/api/v1/transactions/1', {
+      method: 'DELETE',
+      headers: bearer(key),
+      body: { reason: 'auth coverage dry run', dry_run: true },
+    });
+    // 200 preview or 404 if id 1 was never inserted in this file — both mean the
+    // agent is allowed on the v1 route. Dashboard DELETE above stays 403.
+    assert.ok([200, 404].includes(v1Delete.status), `v1 delete -> ${v1Delete.status}`);
 
     const action = await call('/api/v1/agent/actions', {
       method: 'POST',

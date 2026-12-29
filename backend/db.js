@@ -449,6 +449,17 @@ const MIGRATIONS = [
        WHERE pattern = 'UBER' AND category = 'Transport';
     `,
   },
+  {
+    name: '008_soft_delete',
+    // Additive columns only. Existing rows stay undeleted (NULL).
+    columns: {
+      transactions: [
+        ['deleted_at', 'TEXT'],
+        ['deleted_reason', 'TEXT'],
+      ],
+    },
+    sql: `CREATE INDEX IF NOT EXISTS idx_transactions_deleted_at ON transactions(deleted_at);`,
+  },
 ];
 
 function appliedMigrationNames() {
@@ -663,6 +674,7 @@ function listCategoriesInUse() {
     SELECT DISTINCT category AS name FROM transactions
     WHERE type = 'expense'
       AND (raw_message IS NULL OR raw_message NOT LIKE '__budget_alert_%')
+      AND deleted_at IS NULL
   `).all()) add(row.name);
   return [...names].sort((a, b) => a.localeCompare(b));
 }
@@ -730,11 +742,13 @@ const COUNTED_STATES = "('posted', 'refunded')";
 const COUNTED_AMOUNT = '(amount - COALESCE(refunded_amount, 0))';
 const COUNTED_AMOUNT_T = '(t.amount - COALESCE(t.refunded_amount, 0))';
 const POSTED_FILTER = `AND COALESCE(status, 'posted') IN ${COUNTED_STATES}`;
-const VISIBLE_FILTER = SENTINEL_FILTER + ' ' + POSTED_FILTER + ' AND COALESCE(exclude_from_earned, 0) = 0';
+const NOT_DELETED = 'AND deleted_at IS NULL';
+const VISIBLE_FILTER = SENTINEL_FILTER + ' ' + POSTED_FILTER + ' AND COALESCE(exclude_from_earned, 0) = 0 ' + NOT_DELETED;
 
-function getTransactions({ month, category, type, limit = 500, includeReversed = false } = {}) {
+function getTransactions({ month, category, type, limit = 500, includeReversed = false, includeDeleted = false } = {}) {
   const statusSql = includeReversed ? '' : ` ${POSTED_FILTER}`;
-  let query = `SELECT * FROM transactions WHERE 1=1 ${SENTINEL_FILTER}${statusSql}`;
+  const deletedSql = includeDeleted ? '' : ` ${NOT_DELETED}`;
+  let query = `SELECT * FROM transactions WHERE 1=1 ${SENTINEL_FILTER}${statusSql}${deletedSql}`;
   const params = [];
   if (month)    { query += " AND strftime('%Y-%m', date) = ?"; params.push(month); }
   if (category) { query += ' AND category = ?'; params.push(category); }
@@ -769,7 +783,11 @@ function updateTransaction(id, { amount, type, category, description, date }) {
 function bulkDeleteTransactions(ids) {
   if (!ids?.length) return 0;
   const placeholders = ids.map(() => '?').join(',');
-  const { changes } = db.prepare(`DELETE FROM transactions WHERE id IN (${placeholders})`).run(...ids);
+  const when = new Date().toISOString();
+  const { changes } = db.prepare(
+    `UPDATE transactions SET deleted_at = ?, deleted_reason = COALESCE(deleted_reason, 'bulk_delete')
+     WHERE id IN (${placeholders}) AND deleted_at IS NULL`
+  ).run(when, ...ids);
   return changes;
 }
 
@@ -782,17 +800,34 @@ function bulkRecategorize(ids, newCategory) {
   return changes;
 }
 
-function deleteTransaction(id) {
+function softDeleteTransaction(id, { reason = null, at = null } = {}) {
   const tx = db.prepare('SELECT * FROM transactions WHERE id = ?').get(id);
-  if (tx) db.prepare('DELETE FROM transactions WHERE id = ?').run(id);
-  return tx;
+  if (!tx) return null;
+  if (tx.deleted_at) return tx;
+  const when = at || new Date().toISOString();
+  const why = reason != null && String(reason).trim() ? String(reason).trim() : null;
+  db.prepare('UPDATE transactions SET deleted_at = ?, deleted_reason = ? WHERE id = ?')
+    .run(when, why, id);
+  return db.prepare('SELECT * FROM transactions WHERE id = ?').get(id);
+}
+
+function restoreTransaction(id) {
+  const tx = db.prepare('SELECT * FROM transactions WHERE id = ?').get(id);
+  if (!tx) return null;
+  if (!tx.deleted_at) return tx;
+  db.prepare('UPDATE transactions SET deleted_at = NULL, deleted_reason = NULL WHERE id = ?').run(id);
+  return db.prepare('SELECT * FROM transactions WHERE id = ?').get(id);
+}
+
+function deleteTransaction(id, { reason = null } = {}) {
+  return softDeleteTransaction(id, { reason });
 }
 
 function deleteLastTransaction() {
   const tx = db.prepare(
     `SELECT * FROM transactions WHERE 1=1 ${VISIBLE_FILTER} ORDER BY created_at DESC LIMIT 1`
   ).get();
-  if (tx) db.prepare('DELETE FROM transactions WHERE id = ?').run(tx.id);
+  if (tx) return softDeleteTransaction(tx.id, { reason: 'undo_last' });
   return tx;
 }
 
@@ -973,6 +1008,7 @@ function getBudgetsWithSpend(month) {
       ON t.category = b.category
       AND strftime('%Y-%m', t.date) = ?
       AND COALESCE(t.status, 'posted') IN ${COUNTED_STATES}
+      AND t.deleted_at IS NULL
     GROUP BY b.id
     ORDER BY b.category ASC
   `).all(month);
@@ -1009,6 +1045,7 @@ function checkBudgetAlert(category, month) {
     FROM transactions
     WHERE category = ? AND type = 'expense' AND strftime('%Y-%m', date) = ?
       AND COALESCE(status, 'posted') IN ${COUNTED_STATES}
+      AND deleted_at IS NULL
   `).get(category, month);
 
   const pct = spent / budget.monthly_limit;
@@ -1146,7 +1183,7 @@ function deleteSavingsGoal(id) {
 // ─── Portfolio / Investment tracking ──────────────────────────────────────────
 
 function getPortfolioSummary() {
-  const SENTINEL = `AND (raw_message IS NULL OR raw_message NOT LIKE '__budget_alert_%') AND COALESCE(status, 'posted') IN ${COUNTED_STATES}`;
+  const SENTINEL = `AND (raw_message IS NULL OR raw_message NOT LIKE '__budget_alert_%') AND COALESCE(status, 'posted') IN ${COUNTED_STATES} AND deleted_at IS NULL`;
 
   // Money put INTO investments (type = 'investment')
   const investRows = db.prepare(`
@@ -1165,6 +1202,7 @@ function getPortfolioSummary() {
     WHERE t.type = 'income'
       AND (t.raw_message IS NULL OR t.raw_message NOT LIKE '__budget_alert_%')
       AND COALESCE(t.status, 'posted') IN ${COUNTED_STATES}
+      AND t.deleted_at IS NULL
     GROUP BY t.category
     ORDER BY total DESC
   `).all();
@@ -1181,6 +1219,7 @@ function getPortfolioSummary() {
     )
     AND (t.raw_message IS NULL OR t.raw_message NOT LIKE '__budget_alert_%')
     AND COALESCE(t.status, 'posted') IN ${COUNTED_STATES}
+    AND t.deleted_at IS NULL
     ORDER BY t.date DESC, t.created_at DESC
     LIMIT 50
   `).all();
@@ -1195,6 +1234,7 @@ function getPortfolioSummary() {
     WHERE (t.type = 'investment' OR (t.type = 'income' AND c.is_return = 1))
       AND (t.raw_message IS NULL OR t.raw_message NOT LIKE '__budget_alert_%')
       AND COALESCE(t.status, 'posted') IN ${COUNTED_STATES}
+      AND t.deleted_at IS NULL
       AND t.date >= date(?, '-24 months')
     GROUP BY month
     ORDER BY month ASC
@@ -1369,6 +1409,7 @@ function findSmsDebitCandidates({ account_masked, status, merchant, amount }) {
       AND status = ?
       AND account_masked = ?
       AND direction = 'debit'
+      AND deleted_at IS NULL
     ORDER BY date ASC, id ASC
   `).all(status, account_masked);
   const merchantKey = merchant ? String(merchant).toUpperCase() : null;
@@ -1587,6 +1628,7 @@ function listRecentSmsWithoutNote(maxAgeMs = 6 * 60 * 60 * 1000, { openOnly = fa
     WHERE source = 'sms'
       AND direction = 'debit'
       AND COALESCE(status, 'posted') = 'posted'
+      AND deleted_at IS NULL
       AND telegram_notify_message_id IS NOT NULL
       ${reviewedClause}
       AND category_reply_pending = 0
@@ -1613,6 +1655,7 @@ function recentSmsDebits(merchant, afterId = 0, limit = 3) {
   return db.prepare(`
     SELECT * FROM transactions
     WHERE source = 'sms' AND direction = 'debit' AND merchant = ? AND id > ?
+      AND deleted_at IS NULL
     ORDER BY id DESC
     LIMIT ?
   `).all(key, afterId || 0, limit);
@@ -1625,6 +1668,8 @@ module.exports = {
   updateTransaction,
   getTransactions,
   deleteTransaction,
+  softDeleteTransaction,
+  restoreTransaction,
   bulkDeleteTransactions,
   bulkRecategorize,
   deleteLastTransaction,
